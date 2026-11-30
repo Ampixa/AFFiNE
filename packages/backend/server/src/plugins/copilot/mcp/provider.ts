@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { McpAccessMode } from '@prisma/client';
 import z from 'zod/v3';
 
@@ -15,10 +15,18 @@ import { PermissionAccess } from '../../../core/permission';
 import {
   createSchema,
   patchSchema,
+  taskRevisionSchema,
   WorkspaceTasksService,
 } from '../../../core/workspaces/tasks';
 import { DocumentRetrievalService } from '../retrieval/document';
 import { toToolJsonSchema } from '../tools/json-schema';
+import { McpAttachmentService } from './attachment';
+import {
+  ATTACHMENT_MIMES,
+  attachmentInputSchema,
+  attachmentSizeLimit,
+  AttachmentUploadError,
+} from './attachment-input';
 
 type McpTextContent = {
   type: 'text';
@@ -110,6 +118,9 @@ function defineTool<T extends z.ZodTypeAny>(
 
 @Injectable()
 export class WorkspaceMcpProvider {
+  @Inject(McpAttachmentService)
+  private readonly attachments!: McpAttachmentService;
+
   constructor(
     private readonly ac: PermissionAccess,
     private readonly reader: DocReader,
@@ -123,7 +134,8 @@ export class WorkspaceMcpProvider {
   async for(
     userId: string,
     workspaceId: string,
-    accessMode: McpAccessMode = McpAccessMode.READ_ONLY
+    accessMode: McpAccessMode = McpAccessMode.READ_ONLY,
+    credentialId?: string
   ): Promise<WorkspaceMcpServer> {
     await this.ac.user(userId).workspace(workspaceId).assert('Workspace.Read');
 
@@ -399,6 +411,40 @@ export class WorkspaceMcpProvider {
     ];
 
     if (accessMode === McpAccessMode.READ_WRITE && env.mcpWriteEnabled) {
+      if (credentialId) {
+        const limit = attachmentSizeLimit();
+        const parser = attachmentInputSchema(limit);
+        tools.push(
+          defineTool({
+            name: 'upload_attachment',
+            title: 'Upload Attachment',
+            description: `Upload a file as a native attachment block in an editable document. Allowed MIME types: ${ATTACHMENT_MIMES.join(', ')}. Maximum ${limit} decoded bytes (default 10 MiB; server ceiling 25 MiB), plus workspace quotas and 20 attempts/hour/credential. Send canonical contentBase64 with matching file extension. Reuse requestId and identical arguments on retries. afterBlockId is optional; otherwise append to the last page note. Downloads require workspace membership AND source document read access, even if the document is published. No URL or local-path fetching.`,
+            parser,
+            inputSchema: toToolJsonSchema(parser),
+            execute: async (args, { signal }) => {
+              try {
+                return toolText(
+                  JSON.stringify(
+                    await this.attachments.upload(
+                      userId,
+                      workspaceId,
+                      credentialId,
+                      args,
+                      signal
+                    )
+                  )
+                );
+              } catch (error) {
+                return toolError(
+                  error instanceof AttachmentUploadError
+                    ? error.message
+                    : 'UPLOAD_UNAVAILABLE: Upload could not be confirmed. Check the document and retry with the same requestId.'
+                );
+              }
+            },
+          })
+        );
+      }
       const createDocument = defineTool({
         name: 'create_document',
         title: 'Create Document',
@@ -884,10 +930,37 @@ export class WorkspaceMcpProvider {
         );
         add(
           'update_task',
-          'Update task fields using expectedUpdatedAt from read_task. Members may update only own progress; admins may set ownership, deadlines, priority, title and archive state.',
+          'Update task fields using expectedUpdatedAt from read_task. Members may update own progress and optional structure or archive tasks they created; only admins may restore or set ownership, deadlines, priority and title. Moving to doing/done with unresolved prerequisites requires acknowledgeOpenBlockers:true after reviewing read_task warnings.',
           patchSchema.extend({ taskId: id }),
           ({ taskId, ...patch }) =>
             service.update(userId, workspaceId, taskId, patch)
+        );
+        add(
+          'set_task_dependencies',
+          'Replace the prerequisites of a task you can edit. Read first and pass expectedUpdatedAt. New dependencies must be accessible tasks in this workspace; cycles are refused. Inaccessible existing prerequisites cannot be silently removed by replacing the visible list.',
+          z
+            .object({
+              taskId: id,
+              blockedByIds: z.array(id).max(50),
+              expectedUpdatedAt: z.number().int(),
+            })
+            .strict(),
+          ({ taskId, ...patch }) =>
+            service.update(userId, workspaceId, taskId, patch)
+        );
+        add(
+          'archive_task',
+          'Reversibly archive a task you created, or any permitted task as an admin. Keeps comments, history and linked documents. Pass expectedUpdatedAt from read_task. Archived tasks remain in list_tasks with archived=true.',
+          taskRevisionSchema.extend({ taskId: id }),
+          ({ taskId, ...revision }) =>
+            service.archive(userId, workspaceId, taskId, revision)
+        );
+        add(
+          'restore_task',
+          'Restore an archived task. Workspace admins only. Pass expectedUpdatedAt from read_task; existing documents, comments and history are retained.',
+          taskRevisionSchema.extend({ taskId: id }),
+          ({ taskId, ...revision }) =>
+            service.archive(userId, workspaceId, taskId, revision, true)
         );
         add(
           'link_task_document',
